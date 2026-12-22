@@ -2,7 +2,7 @@
 
     python3 -I position.py --price P --iv IV --lo LO --hi HI --exit EXIT \
         [--usdc U --spcx X --pending-aero-usd A] [--start-usdc SU --start-spcx SX --start-value SV --goal G] \
-        [--pool BASE_POOL_ADDRESS] [--hours H] [--red R] [--amber M] [--json]
+        [--pool BASE_POOL_ADDRESS] [--hours H | --clock-hours C [--window-iv W]] [--red R] [--amber M] [--json]
 
 --price        current price of the volatile token in the stablecoin
 --iv           the "normal" annualised IV in % (252-trading-day convention, as quoted)
@@ -11,13 +11,18 @@
 --start-*      the starting amounts and value used for value-vs-holding-only; --goal a target value
 --pool         Base pool address for DexScreener flow (omit to skip the fetch)
 --hours        trading hours left in the session window (6.5 before the open; 0 after the close)
+--clock-hours  instead of --hours: a window of C clock hours on the 24/7 on-chain market (e.g. 7.5 from
+               the 6am check to the pre-open check), timed on a 365-day year like TradingCalc's
+               daysToExpiry = C/24
+--window-iv    IV in % for that window only (e.g. half the normal IV overnight); default --iv.
+               The next-24 h figure always uses --iv over one trading day.
 
 Prints: DexScreener flow (price, momentum, buy share 1h/6h, volume pace, liquidity), value vs
 holding-only, progress to the goal, distances to the edges/auto-exit/levels, and touch
 probabilities for the session and the next 24 h, plus the DATA-line fields.
 
 Touch probability: driftless-in-price GBM (log drift -sigma^2/2) with the reflection formula,
-time in trading years (session hours / 6.5 / 252; 24 h = 1/252).
+time in trading years (session hours / 6.5 / 252; 24 h = 1/252), or for --clock-hours C / 24 / 365.
 """
 import argparse, json, math, sys, urllib.request
 
@@ -63,6 +68,8 @@ def main():
     a.add_argument('--pending-aero-usd', type=float, default=0.0)
     a.add_argument('--iv', type=float, required=True)
     a.add_argument('--hours', type=float, default=6.5)
+    a.add_argument('--clock-hours', type=float)
+    a.add_argument('--window-iv', type=float)
     a.add_argument('--lo', type=float, required=True)
     a.add_argument('--hi', type=float, required=True)
     a.add_argument('--exit', type=float, required=True)
@@ -97,6 +104,13 @@ def main():
             if o.goal and o.goal > o.start_value:
                 out.update(toGoal=round(o.goal - val), goalPct=round((val - o.start_value) / (o.goal - o.start_value) * 100, 1))
     ts, t24 = o.hours / 6.5 / 252, 1 / 252
+    sigw = (o.window_iv if o.window_iv is not None else o.iv) / 100
+    if o.clock_hours is not None:
+        ts = o.clock_hours / 24 / 365
+        wlabel = f"window {o.clock_hours}h clock at IV {o.window_iv if o.window_iv is not None else o.iv}%"
+    else:
+        wlabel = f"session {o.hours}h at IV {o.window_iv if o.window_iv is not None else o.iv}%"
+    out['window'] = wlabel
     lv = {'TopEdge': o.hi, 'BotEdge': o.lo, 'Exit': o.exit}
     if o.red:
         lv['Red'] = o.red
@@ -105,7 +119,7 @@ def main():
     probs = {}
     for k, b in lv.items():
         hit_now = (S >= b) if k == 'TopEdge' else (S <= b)
-        ps = 100.0 if hit_now else 100 * p_touch(S, b, sig, ts)
+        ps = 100.0 if hit_now else 100 * p_touch(S, b, sigw, ts)
         p24 = 100.0 if hit_now else 100 * p_touch(S, b, sig, t24)
         probs[k] = (round(ps), round(p24))
         out[f'p{k}'] = round(ps)
@@ -133,7 +147,7 @@ def main():
             line += f" | to goal ${o.goal:,.0f}: ${out['toGoal']:,} ({out['goalPct']}% of the way)"
         print(line + f" | volatile-token share {out['spcxShare']}%")
     print(f"1-day 1σ at IV {o.iv}%: ±${sd1:.2f} → 68% {out['band68_1d']} | 90% {out['band90_1d']}")
-    print(f"Touch probability (IV {o.iv}%, session {o.hours}h / next 24h):")
+    print(f"Touch probability ({wlabel} / next 24h at IV {o.iv}%):")
     for k, (ps, p24) in probs.items():
         print(f"  {k:8} ${lv[k]:.2f}: {ps}% / {p24}%")
     f = [f"{k}={out[k]}" for k in ('dexPrice', 'buy1h', 'buy6h', 'volPace', 'dexLiq', 'pTopEdge', 'pBotEdge', 'pExit', 'pRed', 'value', 'hold', 'inRange') if k in out]
