@@ -4,6 +4,6 @@ Generic calculation scripts: Ichimoku/EMA/MAMA technicals from TradingView bars,
 and gamma, concentrated-liquidity position maths and barrier-touch probabilities. No data, no keys;
 every position-specific value is passed on the command line.
 
-- `scripts/checks/technicals.py` – `python3 -I technicals.py --transcript --price P`
+- `scripts/checks/technicals.py` – `python3 -I technicals.py --transcript --price P [--gt-pool ADDR] [--exit E [--closure]]` (`--gt-pool`: fresh 24/7 on-chain 1h regime from GeckoTerminal; `--exit`: ATR trailing-exit suggestion)
 - `scripts/checks/options.py` – `python3 -I options.py --transcript --spot S --iv IV --days D`
 - `scripts/checks/position.py` – `python3 -I position.py --price P --iv IV --lo LO --hi HI --exit E [--usdc U --spcx X] [--pool ADDR]`

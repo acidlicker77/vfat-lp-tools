@@ -213,6 +213,70 @@ def analyse(bars, price=None):
     return out
 
 
+# ---------- fresh on-chain 1h bars (GeckoTerminal, 24/7) ----------
+def gt_hourly(pool, network='base'):
+    """Hourly OHLCV for a pool from GeckoTerminal (free, no key; ~10 calls/min). Quote-token prices."""
+    import urllib.request
+    url = (f'https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool}/ohlcv/hour'
+           '?aggregate=1&limit=1000&currency=token')
+    req = urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'lp-tools'})
+    rows = json.load(urllib.request.urlopen(req, timeout=25))['data']['attributes']['ohlcv_list']
+    rows.sort(key=lambda r: r[0])
+    return {'t': [r[0] for r in rows], 'o': [r[1] for r in rows], 'h': [r[2] for r in rows],
+            'l': [r[3] for r in rows], 'c': [r[4] for r in rows], 'v': [r[5] for r in rows]}
+
+
+def onchain_1h(pool, price=None):
+    try:
+        b = gt_hourly(pool)
+    except Exception as ex:
+        return {'error': f'GeckoTerminal fetch failed: {ex}'}
+    px = price if price is not None else b['c'][-1]
+    ich = ichimoku(b, px)
+    e = {n: ema(b['c'], n)[-1] for n in (9, 20, 50, 200)}
+    return {'bars': len(b['c']), 'lastBarUtc': datetime.fromtimestamp(b['t'][-1], timezone.utc).strftime('%Y-%m-%d %H:%M'),
+            'lastClose': round(b['c'][-1], 2), 'tenkan': round(ich['tenkan'], 2), 'kijun': round(ich['kijun'], 2),
+            'cloudBot': round(ich['cloudBot'], 2), 'cloudTop': round(ich['cloudTop'], 2), 'pricePos': ich['pricePos'],
+            'ema': {k: round(v, 2) for k, v in e.items()}, 'regime': regime(ich, e, px),
+            'note': '24h/day bars: 26 bars = ~1 day, faster than session bars'}
+
+
+# ---------- trailing auto-exit suggestion (shadow, user rule 26 Dec 2026) ----------
+def trail(bars, exit_now, closure=False, k=2.0, lookback=22):
+    d, f = bars.get('1D'), bars.get('4h')
+    if not d or not f or len(d['c']) < 78 or len(f['c']) < 90:
+        return {'error': 'need 1D (>=78) and 4h (>=90) bars'}
+    a = atr(d); close = d['c'][-1]
+    ichd = ichimoku(d); ich4 = ichimoku(f)
+    e9, e20 = ema(d['c'], 9)[-1], ema(d['c'], 20)[-1]
+    e4 = {n: ema(f['c'], n)[-1] for n in (9, 20, 50)}
+    reg4 = regime(ich4, e4, f['c'][-1])
+    kij4 = ich4['kijun']; kij4_prev = mid(f['h'], f['l'], len(f['c']) - 7, 26)
+    mama = mama_fama(f).get('state') == 'bull'
+    core = {'aboveDailyCloud': close > ichd['cloudTop'], 'reg4hNotDown': reg4 in ('up', 'range'),
+            'above4hKijun': close > kij4}
+    extra = {'kijun4hRising': kij4 >= kij4_prev, 'dailyEma9AboveEma20': e9 > e20, 'mama4hBull': mama}
+    confirmed = all(core.values()) and any(extra.values())
+    hh = max(d['c'][-lookback:])
+    cand = hh - k * a
+    cap = close - (2.0 if closure else 1.5) * a
+    level = min(cand, cap)
+    tick = math.ceil(math.log(100 / level) / math.log(1.0001))
+    level_t = 100 / 1.0001 ** tick
+    step_min = max(1.0, 0.25 * a)
+    if not confirmed:
+        action, why = 'hold', 'not confirmed: ' + ', '.join([k_ for k_, v in {**core, **extra}.items() if not v])
+    elif level_t < exit_now + step_min:
+        action, why = 'hold', f'level ${level_t:.2f} is less than ${step_min:.2f} above the current ${exit_now:.2f}'
+    else:
+        action, why = 'raise', f'confirmed; highest close {lookback}d ${hh:.2f} - {k}xATR ${a:.2f}'
+    return {'action': action, 'suggested': round(level_t, 2) if action == 'raise' else round(exit_now, 2),
+            'tick': tick if action == 'raise' else None, 'candidate': round(level_t, 2), 'why': why,
+            'highestClose': round(hh, 2), 'atr14': round(a, 2), 'cap': round(cap, 2), 'closureMode': closure,
+            'dailyCloudTop': round(ichd['cloudTop'], 2), 'aboveRedLevel': level_t > ichd['cloudTop'],
+            'core': core, 'extra': extra}
+
+
 def table(o):
     rows = ['| TF | last bar (UTC) | vs cloud | Tenkan | Kijun | cloud bot–top | EMA9/20/50/200 | regime |', '|---|---|---|---|---|---|---|---|']
     for tf, x in o['tf'].items():
@@ -235,12 +299,35 @@ if __name__ == '__main__':
     ap.add_argument('--files', nargs='*')
     ap.add_argument('--price', type=float)
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--gt-pool', help='pool address: add the fresh on-chain 1h regime from GeckoTerminal')
+    ap.add_argument('--exit', type=float, help='current auto-exit price: add the trailing-exit suggestion')
+    ap.add_argument('--closure', action='store_true', help='next session follows a weekend/holiday (2 ATR cap)')
     a = ap.parse_args()
     bars = from_files(a.files) if a.files else from_transcript()
     if not bars:
         sys.exit('No bars found. Fetch NASDAQ:SPCX 1h/4h/1D with get-ohlcv (format columns) first, or pass --files.')
     res = analyse(bars, a.price)
+    data = []
+    if a.gt_pool:
+        res['onchain1h'] = oc = onchain_1h(a.gt_pool, a.price)
+        data.append(f"regime1hOC={oc.get('regime', 'na')}")
+    if a.exit:
+        res['trailExit'] = tr = trail(bars, a.exit, a.closure)
+        data.append(f"trailStop={tr.get('suggested', 'na')}|trailAction={tr.get('action', 'na')}")
+    if data:
+        res['dataFields'] = '|'.join(data)
     if a.json:
         print(json.dumps(res, default=str))
     else:
-        print(table(res)); print(); print(json.dumps({k: v for k, v in res.items() if k != 'tf'}, default=str, indent=1))
+        print(table(res))
+        if res.get('onchain1h') and 'error' not in res['onchain1h']:
+            x = res['onchain1h']
+            print(f"\n1h ON-CHAIN (GeckoTerminal, fresh to {x['lastBarUtc']} UTC): vs cloud {x['pricePos']}, Tenkan {x['tenkan']}, "
+                  f"Kijun {x['kijun']}, cloud {x['cloudBot']}-{x['cloudTop']}, EMA9/20/50 {x['ema'][9]}/{x['ema'][20]}/{x['ema'][50]}, regime {x['regime']}")
+        if res.get('trailExit') and 'error' not in res['trailExit']:
+            x = res['trailExit']
+            print(f"\nTrailing exit (shadow): {x['action'].upper()} – suggested ${x['suggested']}"
+                  + (f" (tick {x['tick']})" if x['tick'] else '') + f"; {x['why']}")
+        if res.get('dataFields'):
+            print('DATA fields:', res['dataFields'])
+        print(); print(json.dumps({k: v for k, v in res.items() if k != 'tf'}, default=str, indent=1))
