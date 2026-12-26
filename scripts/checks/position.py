@@ -21,7 +21,8 @@ Prints: DexScreener flow (price, momentum, buy share 1h/6h, volume pace, liquidi
 holding-only, progress to the goal, distances to the edges/auto-exit/levels, and touch
 probabilities for the session and the next 24 h, plus the DATA-line fields.
 
---gecko        on by default with --pool (--no-gecko to skip): also read GeckoTerminal (free, no key, ~10 calls/min; 3 calls ~7 s apart):
+--gecko        on by default with --pool (--no-gecko to skip): also read GeckoTerminal data (3 calls; keyed CoinGecko
+               on-chain API first, keyless GeckoTerminal fallback paced 7 s apart):
                size-weighted buy share of the last 300 swaps, large trades (--big USD, default 10000),
                the busiest wallet's share, and 5-minute wick checks: how often the price HELD 5 minutes
                below the auto-exit / bottom edge / RED / --trail levels (1-min bars ~21 h: runs of 5+ closes
@@ -68,18 +69,56 @@ def dex(pool):
             'dexLiq': round((p.get('liquidity') or {}).get('usd') or 0)}
 
 
-GT = 'https://api.geckoterminal.com/api/v2/networks/base/pools/'
+# ---------- GeckoTerminal on-chain data: keyed CoinGecko API first, keyless fallback ----------
+# The keyed source needs a CoinGecko (demo) API key; none is stored here. In the check environment a
+# network proxy adds it to requests for api.coingecko.com. Without a key that source fails (401) and the
+# keyless GeckoTerminal API is used, paced to ~10 calls/min (7 s apart, shared across scripts by a stamp file).
+GT_SOURCES = (('coingecko', 'https://api.coingecko.com/api/v3/onchain/networks/base/', 2.2, 2),
+              ('geckoterminal', 'https://api.geckoterminal.com/api/v2/networks/base/', 7.0, 4))
+GT_USED = []
+
+
+def _gt_pace(name, gap):
+    import os, tempfile, time
+    stamp = os.path.join(tempfile.gettempdir(), f'lp-tools-{name}-last')
+    try:
+        wait = float(open(stamp).read()) + gap - time.time()
+    except Exception:
+        wait = 0
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        open(stamp, 'w').write(repr(time.time()))
+    except Exception:
+        pass
+
+
+def gt_fetch(path):
+    """path under networks/base/, e.g. 'pools/<addr>/trades'. Returns the parsed JSON."""
+    import json, time, urllib.error, urllib.request
+    err = None
+    for name, base, gap, tries in GT_SOURCES:
+        for attempt in range(tries):
+            _gt_pace(name, gap)
+            try:
+                req = urllib.request.Request(base + path, headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
+                data = json.load(urllib.request.urlopen(req, timeout=25))
+                GT_USED.append(name)
+                return data
+            except urllib.error.HTTPError as e:
+                err = e
+                if e.code == 429 and attempt < tries - 1:
+                    time.sleep(20 if name == 'geckoterminal' else 5)
+                    continue
+                break
+            except Exception as e:
+                err = e
+                break
+    raise err
 
 
 def gt_get(path):
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(GT + path, headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
-            return json.load(urllib.request.urlopen(req, timeout=25))
-        except urllib.error.HTTPError as e:
-            if e.code == 429 and attempt < 3:
-                time.sleep(20); continue
-            raise
+    return gt_fetch('pools/' + path)
 
 
 def gecko_flow(pool, big=10000.0):
@@ -112,7 +151,6 @@ def _filled(rows, step):
 
 def gecko_wicks(pool, levels):
     m1 = _filled(gt_get(f'{pool}/ohlcv/minute?aggregate=1&limit=1000&currency=token')['data']['attributes']['ohlcv_list'], 60)
-    time.sleep(7)
     m5 = _filled(gt_get(f'{pool}/ohlcv/minute?aggregate=5&limit=1000&currency=token')['data']['attributes']['ohlcv_list'], 300)
     res = {'m1Hours': round((m1[-1][0] - m1[0][0]) / 3600, 1), 'm5Days': round((m5[-1][0] - m5[0][0]) / 86400, 1)}
     for name, lv in levels.items():
@@ -181,7 +219,6 @@ def main():
         if o.trail:
             lvls['Trail'] = o.trail
         try:
-            time.sleep(7)
             out['wicks'] = gecko_wicks(o.pool, lvls)
         except Exception as e:
             out['geckoError'] = (out.get('geckoError', '') + ' bars: ' + str(e)[:100]).strip()
@@ -233,7 +270,7 @@ def main():
         print('DexScreener failed:', out['dexError'])
     if 'gecko' in out:
         g = out['gecko']
-        print(f"GeckoTerminal flow (last 300 swaps, {g['flowMin']} min to {g['flowTo']} UTC, ${g['flowVol']:,}): buy share by SIZE {g['buyUsd']}% "
+        print(f"GeckoTerminal flow via {'/'.join(dict.fromkeys(GT_USED))} (last 300 swaps, {g['flowMin']} min to {g['flowTo']} UTC, ${g['flowVol']:,}): buy share by SIZE {g['buyUsd']}% "
               f"(by count {g['buyCnt']}%) | trades >= ${o.big:,.0f}: {g['bigBuys']} buys / {g['bigSells']} sells, net ${g['bigNet']:+,} | busiest wallet {g['topWal']}% of volume")
     if 'wicks' in out:
         w = out['wicks']

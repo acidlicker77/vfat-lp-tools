@@ -213,14 +213,58 @@ def analyse(bars, price=None):
     return out
 
 
-# ---------- fresh on-chain 1h bars (GeckoTerminal, 24/7) ----------
+# ---------- GeckoTerminal on-chain data: keyed CoinGecko API first, keyless fallback ----------
+# The keyed source needs a CoinGecko (demo) API key; none is stored here. In the check environment a
+# network proxy adds it to requests for api.coingecko.com. Without a key that source fails (401) and the
+# keyless GeckoTerminal API is used, paced to ~10 calls/min (7 s apart, shared across scripts by a stamp file).
+GT_SOURCES = (('coingecko', 'https://api.coingecko.com/api/v3/onchain/networks/base/', 2.2, 2),
+              ('geckoterminal', 'https://api.geckoterminal.com/api/v2/networks/base/', 7.0, 4))
+GT_USED = []
+
+
+def _gt_pace(name, gap):
+    import os, tempfile, time
+    stamp = os.path.join(tempfile.gettempdir(), f'lp-tools-{name}-last')
+    try:
+        wait = float(open(stamp).read()) + gap - time.time()
+    except Exception:
+        wait = 0
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        open(stamp, 'w').write(repr(time.time()))
+    except Exception:
+        pass
+
+
+def gt_fetch(path):
+    """path under networks/base/, e.g. 'pools/<addr>/trades'. Returns the parsed JSON."""
+    import json, time, urllib.error, urllib.request
+    err = None
+    for name, base, gap, tries in GT_SOURCES:
+        for attempt in range(tries):
+            _gt_pace(name, gap)
+            try:
+                req = urllib.request.Request(base + path, headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
+                data = json.load(urllib.request.urlopen(req, timeout=25))
+                GT_USED.append(name)
+                return data
+            except urllib.error.HTTPError as e:
+                err = e
+                if e.code == 429 and attempt < tries - 1:
+                    time.sleep(20 if name == 'geckoterminal' else 5)
+                    continue
+                break
+            except Exception as e:
+                err = e
+                break
+    raise err
+
+
+# ---------- fresh on-chain 1h bars (24/7) ----------
 def gt_hourly(pool, network='base'):
-    """Hourly OHLCV for a pool from GeckoTerminal (free, no key; ~10 calls/min). Quote-token prices."""
-    import urllib.request
-    url = (f'https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool}/ohlcv/hour'
-           '?aggregate=1&limit=1000&currency=token')
-    req = urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'lp-tools'})
-    rows = json.load(urllib.request.urlopen(req, timeout=25))['data']['attributes']['ohlcv_list']
+    """Hourly OHLCV for a Base pool (quote-token prices), via gt_fetch."""
+    rows = gt_fetch(f'pools/{pool}/ohlcv/hour?aggregate=1&limit=1000&currency=token')['data']['attributes']['ohlcv_list']
     rows.sort(key=lambda r: r[0])
     return {'t': [r[0] for r in rows], 'o': [r[1] for r in rows], 'h': [r[2] for r in rows],
             'l': [r[3] for r in rows], 'c': [r[4] for r in rows], 'v': [r[5] for r in rows]}
@@ -315,16 +359,7 @@ if __name__ == '__main__':
         res['trailExit'] = tr = trail(bars, a.exit, a.closure)
         if a.gt_pool and tr.get('action') == 'raise':
             try:   # wick check: would the suggested floor have been held below for 5 min in the last ~3.5 days?
-                import time as _t; _t.sleep(7)
-                rq = urllib.request.Request(f'https://api.geckoterminal.com/api/v2/networks/base/pools/{a.gt_pool}/ohlcv/minute?aggregate=5&limit=1000&currency=token',
-                                            headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
-                for _try in range(4):
-                    try:
-                        m5 = json.load(urllib.request.urlopen(rq, timeout=25))['data']['attributes']['ohlcv_list']; break
-                    except urllib.error.HTTPError as he:
-                        if he.code != 429 or _try == 3:
-                            raise
-                        _t.sleep(20)
+                m5 = gt_fetch(f'pools/{a.gt_pool}/ohlcv/minute?aggregate=5&limit=1000&currency=token')['data']['attributes']['ohlcv_list']
                 held = sum(1 for r in m5 if r[2] < tr['suggested']); lo5 = min(r[3] for r in m5)
                 tr['wick5m'] = {'barsHeldBelow': held, 'lowest': round(lo5, 2), 'days': round((max(r[0] for r in m5) - min(r[0] for r in m5)) / 86400, 1)}
                 if held:
@@ -344,7 +379,7 @@ if __name__ == '__main__':
         print(table(res))
         if res.get('onchain1h') and 'error' not in res['onchain1h']:
             x = res['onchain1h']
-            print(f"\n1h ON-CHAIN (GeckoTerminal, fresh to {x['lastBarUtc']} UTC): vs cloud {x['pricePos']}, Tenkan {x['tenkan']}, "
+            print(f"\n1h ON-CHAIN ({'/'.join(dict.fromkeys(GT_USED)) or 'GeckoTerminal'} data, fresh to {x['lastBarUtc']} UTC): vs cloud {x['pricePos']}, Tenkan {x['tenkan']}, "
                   f"Kijun {x['kijun']}, cloud {x['cloudBot']}-{x['cloudTop']}, EMA9/20/50 {x['ema'][9]}/{x['ema'][20]}/{x['ema'][50]}, regime {x['regime']}")
         if res.get('trailExit') and 'error' not in res['trailExit']:
             x = res['trailExit']
