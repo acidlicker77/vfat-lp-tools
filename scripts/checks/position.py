@@ -72,13 +72,13 @@ GT = 'https://api.geckoterminal.com/api/v2/networks/base/pools/'
 
 
 def gt_get(path):
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             req = urllib.request.Request(GT + path, headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
             return json.load(urllib.request.urlopen(req, timeout=25))
         except urllib.error.HTTPError as e:
-            if e.code == 429 and attempt < 2:
-                time.sleep(15); continue
+            if e.code == 429 and attempt < 3:
+                time.sleep(20); continue
             raise
 
 

@@ -318,13 +318,13 @@ if __name__ == '__main__':
                 import time as _t; _t.sleep(7)
                 rq = urllib.request.Request(f'https://api.geckoterminal.com/api/v2/networks/base/pools/{a.gt_pool}/ohlcv/minute?aggregate=5&limit=1000&currency=token',
                                             headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
-                for _try in range(3):
+                for _try in range(4):
                     try:
                         m5 = json.load(urllib.request.urlopen(rq, timeout=25))['data']['attributes']['ohlcv_list']; break
                     except urllib.error.HTTPError as he:
-                        if he.code != 429 or _try == 2:
+                        if he.code != 429 or _try == 3:
                             raise
-                        _t.sleep(15)
+                        _t.sleep(20)
                 held = sum(1 for r in m5 if r[2] < tr['suggested']); lo5 = min(r[3] for r in m5)
                 tr['wick5m'] = {'barsHeldBelow': held, 'lowest': round(lo5, 2), 'days': round((max(r[0] for r in m5) - min(r[0] for r in m5)) / 86400, 1)}
                 if held:
