@@ -21,10 +21,18 @@ Prints: DexScreener flow (price, momentum, buy share 1h/6h, volume pace, liquidi
 holding-only, progress to the goal, distances to the edges/auto-exit/levels, and touch
 probabilities for the session and the next 24 h, plus the DATA-line fields.
 
+--gecko        on by default with --pool (--no-gecko to skip): also read GeckoTerminal (free, no key, ~10 calls/min; 3 calls ~7 s apart):
+               size-weighted buy share of the last 300 swaps, large trades (--big USD, default 10000),
+               the busiest wallet's share, and 5-minute wick checks: how often the price HELD 5 minutes
+               below the auto-exit / bottom edge / RED / --trail levels (1-min bars ~21 h: runs of 5+ closes
+               below; 5-min bars ~3.5 days: whole bars below), the closest approach to each level, and the
+               deepest drop below the prior-24 h high close that held a full 5 minutes (dd5m).
+--trail        a trailing-exit candidate level to wick-check as well
+
 Touch probability: driftless-in-price GBM (log drift -sigma^2/2) with the reflection formula,
 time in trading years (session hours / 6.5 / 252; 24 h = 1/252), or for --clock-hours C / 24 / 365.
 """
-import argparse, json, math, sys, urllib.request
+import argparse, json, math, sys, time, urllib.error, urllib.request
 
 
 
@@ -60,6 +68,74 @@ def dex(pool):
             'dexLiq': round((p.get('liquidity') or {}).get('usd') or 0)}
 
 
+GT = 'https://api.geckoterminal.com/api/v2/networks/base/pools/'
+
+
+def gt_get(path):
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(GT + path, headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
+            return json.load(urllib.request.urlopen(req, timeout=25))
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < 2:
+                time.sleep(15); continue
+            raise
+
+
+def gecko_flow(pool, big=10000.0):
+    rows = [x['attributes'] for x in gt_get(f'{pool}/trades')['data']]
+    vol = lambda r: float(r.get('volume_in_usd') or 0)
+    buy = sum(vol(r) for r in rows if r['kind'] == 'buy'); sell = sum(vol(r) for r in rows if r['kind'] == 'sell')
+    ts = sorted(r['block_timestamp'] for r in rows)
+    from datetime import datetime
+    span = (datetime.fromisoformat(ts[-1].replace('Z', '+00:00')) - datetime.fromisoformat(ts[0].replace('Z', '+00:00'))).total_seconds() / 60
+    bigb = [vol(r) for r in rows if r['kind'] == 'buy' and vol(r) >= big]
+    bigs = [vol(r) for r in rows if r['kind'] == 'sell' and vol(r) >= big]
+    w = {}
+    for r in rows:
+        k = (r.get('tx_from_address') or '').lower(); w[k] = w.get(k, 0) + vol(r)
+    tot = buy + sell
+    return {'buyUsd': round(100 * buy / tot) if tot else None, 'buyCnt': round(100 * sum(r['kind'] == 'buy' for r in rows) / len(rows)),
+            'flowMin': round(span), 'flowVol': round(tot), 'flowTo': ts[-1][:16].replace('T', ' '),
+            'bigBuys': len(bigb), 'bigSells': len(bigs), 'bigNet': round(sum(bigb) - sum(bigs)),
+            'topWal': round(100 * max(w.values()) / tot) if tot else None}
+
+
+def _filled(rows, step):
+    rows = sorted(rows, key=lambda r: r[0]); out = []
+    for r in rows:
+        while out and r[0] - out[-1][0] > step:          # no swaps in a bar: price unchanged
+            c = out[-1][4]; out.append([out[-1][0] + step, c, c, c, c])
+        out.append(r[:5])
+    return out
+
+
+def gecko_wicks(pool, levels):
+    m1 = _filled(gt_get(f'{pool}/ohlcv/minute?aggregate=1&limit=1000&currency=token')['data']['attributes']['ohlcv_list'], 60)
+    time.sleep(7)
+    m5 = _filled(gt_get(f'{pool}/ohlcv/minute?aggregate=5&limit=1000&currency=token')['data']['attributes']['ohlcv_list'], 300)
+    res = {'m1Hours': round((m1[-1][0] - m1[0][0]) / 3600, 1), 'm5Days': round((m5[-1][0] - m5[0][0]) / 86400, 1)}
+    for name, lv in levels.items():
+        runs, run = 0, 0
+        for r in m1:
+            run = run + 1 if r[4] < lv else 0
+            if run == 5:
+                runs += 1
+        held5 = sum(1 for r in m5 if r[2] < lv)
+        lo = min(r[3] for r in m5)
+        res[name] = {'level': round(lv, 2), 'holds1m': runs, 'holds5m': held5, 'minLow': round(lo, 2), 'gapPct': round((lo / lv - 1) * 100, 2)}
+    dd, at = 0.0, None
+    for i in range(1, len(m5)):
+        ref = max(r[4] for r in m5[max(0, i - 288):i])
+        d = (ref - m5[i][2]) / ref
+        if d > dd:
+            dd, at = d, m5[i][0]
+    res['dd5mPct'] = round(dd * 100, 2)
+    from datetime import datetime, timezone
+    res['dd5mAt'] = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d %H:%M') if at else None
+    return res
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument('--price', type=float, required=True)
@@ -81,6 +157,10 @@ def main():
     a.add_argument('--red', type=float)
     a.add_argument('--amber', type=float)
     a.add_argument('--no-dex', action='store_true')
+    a.add_argument('--gecko', action='store_true', help='kept for compatibility; on by default with --pool')
+    a.add_argument('--no-gecko', action='store_true')
+    a.add_argument('--big', type=float, default=10000.0)
+    a.add_argument('--trail', type=float)
     a.add_argument('--json', action='store_true')
     o = a.parse_args()
     S, sig = o.price, o.iv / 100
@@ -90,6 +170,21 @@ def main():
             out.update(dex(o.pool))
         except Exception as e:
             out['dexError'] = str(e)[:120]
+    if o.pool and not o.no_gecko:
+        try:
+            out['gecko'] = gecko_flow(o.pool, o.big)
+        except Exception as e:
+            out['geckoError'] = 'trades: ' + str(e)[:100]
+        lvls = {'Exit': o.exit, 'BotEdge': o.lo}
+        if o.red:
+            lvls['Red'] = o.red
+        if o.trail:
+            lvls['Trail'] = o.trail
+        try:
+            time.sleep(7)
+            out['wicks'] = gecko_wicks(o.pool, lvls)
+        except Exception as e:
+            out['geckoError'] = (out.get('geckoError', '') + ' bars: ' + str(e)[:100]).strip()
     inr = o.lo <= S <= o.hi
     out.update(inRange='yes' if inr else 'no',
                distTop=round((o.hi / S - 1) * 100, 2), distBot=round((o.lo / S - 1) * 100, 2), distExit=round((o.exit / S - 1) * 100, 2))
@@ -136,6 +231,22 @@ def main():
               f"buy share 1h {out['buy1h']}% 6h {out['buy6h']}% 24h {out['buy24h']}% | vol pace {out['volPace']} | vol24h ${out['vol24h']:,} | liq ${out['dexLiq']:,}")
     elif 'dexError' in out:
         print('DexScreener failed:', out['dexError'])
+    if 'gecko' in out:
+        g = out['gecko']
+        print(f"GeckoTerminal flow (last 300 swaps, {g['flowMin']} min to {g['flowTo']} UTC, ${g['flowVol']:,}): buy share by SIZE {g['buyUsd']}% "
+              f"(by count {g['buyCnt']}%) | trades >= ${o.big:,.0f}: {g['bigBuys']} buys / {g['bigSells']} sells, net ${g['bigNet']:+,} | busiest wallet {g['topWal']}% of volume")
+    if 'wicks' in out:
+        w = out['wicks']
+        print(f"5-minute wick check (1-min bars {w['m1Hours']} h, 5-min bars {w['m5Days']} d):")
+        for k, v in w.items():
+            if isinstance(v, dict):
+                print(f"  {k:8} ${v['level']:.2f}: held 5 min below {v['holds1m']}x (1-min, last {w['m1Hours']} h) / {v['holds5m']} whole 5-min bars below "
+                      f"(last {w['m5Days']} d) | lowest ${v['minLow']:.2f} ({v['gapPct']:+.2f}% vs level)")
+        print(f"  deepest 5-min-held drop below the prior-24 h high close: {w['dd5mPct']}% (at {w['dd5mAt']} UTC)")
+        print("  Read: 'held 5 min below' = a 5-minute-delay auto-exit at that level WOULD have fired in that window. "
+              "Buy share by size beats trade counts but covers only the last ~300 swaps (~2 h).")
+    if 'geckoError' in out:
+        print('GeckoTerminal failed:', out['geckoError'])
     print(f"Price ${S:.2f}: in range {out['inRange']} | top ${o.hi} ({out['distTop']:+.2f}%) | bottom ${o.lo} ({out['distBot']:+.2f}%) | auto-exit ${o.exit} ({out['distExit']:+.2f}%)")
     if 'value' in out:
         line = f"Value ${out['value']:,}"
@@ -151,6 +262,12 @@ def main():
     for k, (ps, p24) in probs.items():
         print(f"  {k:8} ${lv[k]:.2f}: {ps}% / {p24}%")
     f = [f"{k}={out[k]}" for k in ('dexPrice', 'buy1h', 'buy6h', 'volPace', 'dexLiq', 'pTopEdge', 'pBotEdge', 'pExit', 'pRed', 'value', 'hold', 'inRange') if k in out]
+    if 'gecko' in out:
+        g = out['gecko']; f += [f"buyUsd={g['buyUsd']}%", f"bigNet={g['bigNet']}", f"topWal={g['topWal']}%"]
+    if 'wicks' in out:
+        w = out['wicks']
+        f += [f"wick{k}={v['holds1m']}/{v['holds5m']}" for k, v in w.items() if isinstance(v, dict)]
+        f += [f"gapExit={w['Exit']['gapPct']}%", f"dd5m={w['dd5mPct']}%"]
     print('DATA fields:', '|'.join(x.replace('buy1h=', 'buy1h=').rstrip() for x in f))
 
 

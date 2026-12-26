@@ -13,7 +13,7 @@ The transcript mode avoids re-typing the bars: it scans the newest Claude transc
 (~/.claude/projects/**/*.jsonl) for the latest get-ohlcv results per interval.
 Method notes: docs/methodology.md (sections 4, 5). Written 21 Dec 2026.
 """
-import argparse, glob, json, math, os, sys
+import argparse, glob, json, math, os, sys, urllib.error, urllib.request
 from datetime import datetime, timezone
 
 FIB_RALLY = (112.93, 156.97)      # low -> high (updated automatically if a new high forms)
@@ -313,6 +313,28 @@ if __name__ == '__main__':
         data.append(f"regime1hOC={oc.get('regime', 'na')}")
     if a.exit:
         res['trailExit'] = tr = trail(bars, a.exit, a.closure)
+        if a.gt_pool and tr.get('action') == 'raise':
+            try:   # wick check: would the suggested floor have been held below for 5 min in the last ~3.5 days?
+                import time as _t; _t.sleep(7)
+                rq = urllib.request.Request(f'https://api.geckoterminal.com/api/v2/networks/base/pools/{a.gt_pool}/ohlcv/minute?aggregate=5&limit=1000&currency=token',
+                                            headers={'Accept': 'application/json', 'User-Agent': 'lp-tools/1.0'})
+                for _try in range(3):
+                    try:
+                        m5 = json.load(urllib.request.urlopen(rq, timeout=25))['data']['attributes']['ohlcv_list']; break
+                    except urllib.error.HTTPError as he:
+                        if he.code != 429 or _try == 2:
+                            raise
+                        _t.sleep(15)
+                held = sum(1 for r in m5 if r[2] < tr['suggested']); lo5 = min(r[3] for r in m5)
+                tr['wick5m'] = {'barsHeldBelow': held, 'lowest': round(lo5, 2), 'days': round((max(r[0] for r in m5) - min(r[0] for r in m5)) / 86400, 1)}
+                if held:
+                    tr['action'] = 'hold'
+                    tr['why'] = (f"wick check: the price held below ${tr['suggested']} for {held} whole 5-min bar(s) in the last "
+                                 f"{tr['wick5m']['days']} d, so a 5-minute-delay exit there would have fired; keep ${a.exit:.2f}")
+                    tr['suggested'], tr['tick'] = a.exit, None
+            except Exception as e:
+                tr['wick5m'] = {'error': str(e)[:100]}
+                tr['why'] += ' (5-min wick check unavailable: unchecked)'
         data.append(f"trailStop={tr.get('suggested', 'na')}|trailAction={tr.get('action', 'na')}")
     if data:
         res['dataFields'] = '|'.join(data)
@@ -328,6 +350,10 @@ if __name__ == '__main__':
             x = res['trailExit']
             print(f"\nTrailing exit (shadow): {x['action'].upper()} – suggested ${x['suggested']}"
                   + (f" (tick {x['tick']})" if x['tick'] else '') + f"; {x['why']}")
+            w = x.get('wick5m')
+            if w:
+                print('  5-min wick check: ' + (f"failed ({w['error']})" if 'error' in w else
+                      f"{w['barsHeldBelow']} whole 5-min bars below the level in {w['days']} d, lowest ${w['lowest']}"))
         if res.get('dataFields'):
             print('DATA fields:', res['dataFields'])
         print(); print(json.dumps({k: v for k, v in res.items() if k != 'tf'}, default=str, indent=1))
