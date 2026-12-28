@@ -243,6 +243,8 @@ def main():
     else:
         wlabel = f"session {o.hours}h at IV {o.window_iv if o.window_iv is not None else o.iv}%"
     out['window'] = wlabel
+    out['asOf'] = time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())
+    out['pWinH'] = o.clock_hours if o.clock_hours is not None else o.hours
     lv = {'TopEdge': o.hi, 'BotEdge': o.lo, 'Exit': o.exit}
     if o.red:
         lv['Red'] = o.red
@@ -298,7 +300,7 @@ def main():
     print(f"Touch probability ({wlabel} / next 24h at IV {o.iv}%):")
     for k, (ps, p24) in probs.items():
         print(f"  {k:8} ${lv[k]:.2f}: {ps}% / {p24}%")
-    f = [f"{k}={out[k]}" for k in ('dexPrice', 'buy1h', 'buy6h', 'volPace', 'dexLiq', 'pTopEdge', 'pBotEdge', 'pExit', 'pRed', 'value', 'hold', 'inRange') if k in out]
+    f = [f"{k}={out[k]}" for k in ('asOf', 'pWinH', 'dexPrice', 'buy1h', 'buy6h', 'volPace', 'dexLiq', 'pTopEdge', 'pBotEdge', 'pExit', 'pRed', 'value', 'hold', 'inRange') if k in out]
     if 'gecko' in out:
         g = out['gecko']; f += [f"buyUsd={g['buyUsd']}%", f"bigNet={g['bigNet']}", f"topWal={g['topWal']}%"]
     if 'wicks' in out:
