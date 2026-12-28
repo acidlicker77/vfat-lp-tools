@@ -5,6 +5,11 @@ https://www.nasdaq.com/market-activity/stocks/spcx/option-chain with formats ["m
 
     python3 -I options.py --transcript --spot 152.1 --iv 34 --days 1
     python3 -I options.py --file chain.md --spot 152.1 --iv 34 --days 1   # saved markdown instead
+    python3 -I options.py --cboe chain.json[.gz] [--expiry YYYY-MM-DD] [--spot ..] [--iv ..] [--days ..]
+        Cboe delayed-quotes JSON (cdn.cboe.com/api/global/delayed_quotes/options/SPCX.json) instead of the Nasdaq page:
+        every expiry and strike. Spot, ATM IV and days default to the file's own values (current price, the mean IV of
+        the call and put at the strike nearest spot, days to 16:00 ET on the expiry); the nearest expiry by default.
+        The result also lists max pain and ATM IV for every expiry ("byExpiry").
     add --json for machine-readable output only
 
 --iv is the ATM IV in % for that expiry (read it from the Cboe quote table); --days is calendar
@@ -45,6 +50,50 @@ def parse(md):
         rows.append({'strike': k, 'callVol': num(cells[4]) or 0, 'callOI': num(cells[5]) or 0,
                      'putVol': num(cells[12]) or 0, 'putOI': num(cells[13]) or 0})
     return (exp.group(1) if exp else 'unknown'), sorted(rows, key=lambda r: r['strike'])
+
+
+OCC = re.compile(r'^([A-Z.]+?)(\d{6})([CP])(\d{8})$')
+
+
+def load_cboe(path):
+    import gzip
+    raw = (gzip.open if path.endswith('.gz') else open)(path, 'rb').read()
+    d = json.loads(raw)
+    data = d.get('data', d)
+    by = {}
+    for o in data.get('options') or []:
+        m = OCC.match(o.get('option', ''))
+        if not m:
+            continue
+        exp = '20' + m.group(2)[:2] + '-' + m.group(2)[2:4] + '-' + m.group(2)[4:]
+        k = int(m.group(4)) / 1000
+        r = by.setdefault(exp, {}).setdefault(k, {'strike': k, 'callVol': 0, 'callOI': 0, 'putVol': 0, 'putOI': 0})
+        side = 'call' if m.group(3) == 'C' else 'put'
+        r[side + 'Vol'] = float(o.get('volume') or 0)
+        r[side + 'OI'] = float(o.get('open_interest') or 0)
+        r[side + 'IV'] = float(o.get('iv') or 0)
+    spot = data.get('current_price') or data.get('close')
+    return {e: sorted(v.values(), key=lambda r: r['strike']) for e, v in sorted(by.items())}, spot
+
+
+def days_to(exp):
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    y, m, dd = map(int, exp.split('-'))
+    t = datetime(y, m, dd, 16, 0, tzinfo=ZoneInfo('America/New_York'))
+    return max((t - datetime.now(timezone.utc)).total_seconds() / 86400, 0.02)
+
+
+def atm_iv(rows, spot):
+    r = min(rows, key=lambda r: abs(r['strike'] - spot))
+    ivs = [r.get(x) for x in ('callIV', 'putIV') if r.get(x)]
+    return round(100 * sum(ivs) / len(ivs), 1) if ivs else None
+
+
+def max_pain(rows):
+    strikes = [r['strike'] for r in rows]
+    pain = {P: sum(r['callOI'] * max(P - r['strike'], 0) + r['putOI'] * max(r['strike'] - P, 0) for r in rows) for P in strikes}
+    return min(pain, key=pain.get) if pain else None
 
 
 def from_transcript():
@@ -126,11 +175,33 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--transcript', action='store_true')
     ap.add_argument('--file')
-    ap.add_argument('--spot', type=float, required=True)
-    ap.add_argument('--iv', type=float, required=True, help='ATM IV in percent')
-    ap.add_argument('--days', type=float, required=True, help='calendar days to expiry')
+    ap.add_argument('--cboe', help='Cboe delayed-quotes JSON file (optionally .gz) instead of the Nasdaq page')
+    ap.add_argument('--expiry', help='with --cboe: YYYY-MM-DD (default: the nearest expiry with open interest)')
+    ap.add_argument('--spot', type=float)
+    ap.add_argument('--iv', type=float, help='ATM IV in percent')
+    ap.add_argument('--days', type=float, help='calendar days to expiry')
     ap.add_argument('--json', action='store_true')
     a = ap.parse_args()
+    if a.cboe:
+        chains, fspot = load_cboe(a.cboe)
+        live = {e: r for e, r in chains.items() if sum(x['callOI'] + x['putOI'] for x in r) > 0 and days_to(e) > 0.02}
+        if not live:
+            sys.exit('Cboe file has no options with open interest.')
+        exp = a.expiry or min(live)
+        if exp not in chains:
+            sys.exit(f'expiry {exp} not in the file; have {", ".join(chains)}')
+        spot = a.spot or float(fspot)
+        rows = chains[exp]
+        iv = a.iv or atm_iv(rows, spot)
+        days = a.days or round(days_to(exp), 2)
+        res = {'expiry': exp, 'source': 'cboe', **analyse(rows, spot, iv, days),
+               'byExpiry': [{'expiry': e, 'maxPain': max_pain(r), 'atmIV': atm_iv(r, spot),
+                             'callOI': int(sum(x['callOI'] for x in r)), 'putOI': int(sum(x['putOI'] for x in r))}
+                            for e, r in live.items()]}
+        print(json.dumps(res, default=str, indent=None if a.json else 1))
+        sys.exit(0)
+    if a.spot is None or a.iv is None or a.days is None:
+        sys.exit('--spot, --iv and --days are required with the Nasdaq page')
     md = open(a.file).read() if a.file else from_transcript()
     if not md:
         sys.exit('No Nasdaq option-chain page found. Scrape it with Firecrawl (formats ["markdown"]) first, or pass --file.')
