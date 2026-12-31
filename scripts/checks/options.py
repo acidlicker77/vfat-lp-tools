@@ -181,7 +181,23 @@ if __name__ == '__main__':
     ap.add_argument('--iv', type=float, help='ATM IV in percent')
     ap.add_argument('--days', type=float, help='calendar days to expiry')
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--pack-chain', help='check pack JSON (its "options" block: open interest from Yahoo, fetched on the '
+                                         'host) instead of the Nasdaq page; needs --spot and --iv')
     a = ap.parse_args()
+    if a.pack_chain:
+        o = (json.load(open(a.pack_chain)).get('options') or {})
+        live = [x for x in o.get('expiries', []) if days_to(x['expiry']) > 0.02 and (x['callOI'] or x['putOI'])]
+        if not live or a.spot is None or a.iv is None:
+            sys.exit('pack has no live options expiry' if not live else '--spot and --iv are required with --pack-chain')
+        x = min(live, key=lambda e: e['expiry'])
+        rows = [{'strike': float(k), 'callOI': float(c), 'putOI': float(p)} for k, c, p in x['chain']]
+        days = a.days or round(days_to(x['expiry']), 2)
+        res = {'expiry': x['expiry'], 'source': f"pack ({o.get('source')}, fetched {o.get('fetched_utc')}, "
+                                                  f"{o.get('age_h')} h before the pack)", **analyse(rows, a.spot, a.iv, days),
+               'byExpiry': [{'expiry': e['expiry'], 'maxPain': e['maxPain'], 'callOI': e['callOI'], 'putOI': e['putOI']}
+                            for e in live]}
+        print(json.dumps(res, default=str, indent=None if a.json else 1))
+        sys.exit(0)
     if a.cboe:
         chains, fspot = load_cboe(a.cboe)
         live = {e: r for e, r in chains.items() if sum(x['callOI'] + x['putOI'] for x in r) > 0 and days_to(e) > 0.02}

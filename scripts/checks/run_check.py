@@ -6,7 +6,9 @@ DATA fields line. Generic: every pool address, range, level and amount comes fro
 
 - technicals.py --transcript (the TradingView bars already fetched in this session); with --trail-exit it adds the
   trailing-exit suggestion.
-- options.py --transcript (the scraped option-chain page) when --opt-iv and --opt-days are given.
+- options.py with --opt-iv: on the pack's options chain (open interest fetched from Yahoo on the host, nearest live
+  expiry) when the pack is fresh and carries one; otherwise --transcript (the scraped Nasdaq page), which needs
+  --opt-days too.
 - position.py with every position option passed through (--usdc, --spcx, --pending-aero-usd, --hours or
   --clock-hours/--window-iv, --red, --amber, --start-*, --goal, --pool ...).
 - PACK: if a fresh precomputed pack exists (default ../../pack/latest.json, i.e. pack/latest.json at the root of this
@@ -173,11 +175,27 @@ def main(argv=None):
             elif n84 is None:
                 notes.append(f"trail: ${tr.get('suggested')} is outside the pack grid (wick check unchecked)")
 
-    # 2. options
-    if a.opt_iv is not None and a.opt_days is not None:
-        rc, out, err = run([os.path.join(HERE, "options.py"), "--transcript", "--spot", str(a.price),
-                            "--iv", str(a.opt_iv), "--days", str(a.opt_days)])
-        print("=== options.py ===\n" + (out if rc == 0 else f"FAILED ({rc}): {err.strip()[-300:]}"))
+    # 2. options: the pack's chain (Yahoo open interest fetched on the host; days counted to its own expiry) when the
+    #    pack is fresh and has one, else the scraped Nasdaq page from this session's transcript
+    if a.opt_iv is not None:
+        o = (pk or {}).get("options") or {}
+        rc = None
+        if o.get("expiries"):
+            rc, out, err = run([os.path.join(HERE, "options.py"), "--pack-chain", a.pack, "--spot", str(a.price),
+                                "--iv", str(a.opt_iv)])
+            if rc == 0:
+                notes.append(f"options: from the pack ({o.get('source')}, fetched {o.get('fetched_utc')}); "
+                             "no Nasdaq scrape needed")
+            else:
+                notes.append(f"options: pack chain not usable ({err.strip()[-120:]})")
+        if rc != 0 and a.opt_days is not None:
+            rc, out, err = run([os.path.join(HERE, "options.py"), "--transcript", "--spot", str(a.price),
+                                "--iv", str(a.opt_iv), "--days", str(a.opt_days)])
+            notes.append("options: from the scraped Nasdaq page")
+        if rc is None:
+            notes.append("options: no pack chain and no --opt-days; options skipped")
+        else:
+            print("=== options.py ===\n" + (out if rc == 0 else f"FAILED ({rc}): {err.strip()[-300:]}"))
 
     # 3. position
     p = [os.path.join(HERE, "position.py"), "--price", str(a.price), "--iv", str(a.iv), "--lo", str(a.lo),
