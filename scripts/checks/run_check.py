@@ -6,6 +6,7 @@ DATA fields line. Generic: every pool address, range, level and amount comes fro
 
 - technicals.py --transcript (the TradingView bars already fetched in this session); with --trail-exit it adds the
   trailing-exit suggestion.
+- rules.py: strategy rules 22-24 (support zones and re-entry, upper wicks in shadow, the time stop); pass --trend.
 - options.py with --opt-iv: on the pack's options chain (open interest fetched from Yahoo on the host, nearest live
   expiry) when the pack is fresh and carries one; otherwise --transcript (the scraped Nasdaq page), which needs
   --opt-days too.
@@ -148,6 +149,7 @@ def main(argv=None):
     ap.add_argument("--pack", default=DEFAULT_PACK)
     ap.add_argument("--no-pack", action="store_true")
     ap.add_argument("--no-dex", action="store_true")
+    ap.add_argument("--trend", help="the check's trend call (green/amber/red) from the last completed closes: rules 22-24")
     a = ap.parse_args(argv)
 
     pk, why = (None, "pack disabled") if a.no_pack else load_pack(a.pack)
@@ -212,6 +214,18 @@ def main(argv=None):
     print("=== position.py ===\n" + (out if rc == 0 else f"FAILED ({rc}): {err.strip()[-300:]}"))
     if rc == 0:
         merged.update(data_fields(out))
+
+    # 3b. strategy rules 22-24 (re-entry at support, upper-wick shadow, time stop) from the same transcript bars
+    #     (only with --trend: rule 24 needs the check's trend call; the checks can also run rules.py on its own after it)
+    if a.trend:
+        r = [os.path.join(HERE, "rules.py"), "--transcript", "--price", str(a.price), "--lo", str(a.lo),
+             "--trend", a.trend, "--pack", a.pack]
+        rc, out, err = run(r)
+        print("=== rules.py (22-24) ===\n" + (out if rc == 0 else f"FAILED ({rc}): {(err or out).strip()[-300:]}"))
+        if rc == 0:
+            merged.update(data_fields(out))
+        else:
+            notes.append("rules 22-24: rules.py failed – apply them by hand from the strategy rules")
 
     # 4. pack blocks
     if use_pack:
